@@ -3,15 +3,16 @@
 import asyncio
 import os
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from qqmusic_api import Client, Credential
-from qqmusic_api.models.base import Song
+from qqmusic_api.models.base import Album, Singer, Song
 from qqmusic_api.models.login import QRCodeLoginEvents, QRLoginType
 from qqmusic_api.modules.login_utils import QRCodeLoginSession
 from qqmusic_api.modules.song import BaseSongFileType, SongFileInfo, SongFileType
@@ -59,6 +60,77 @@ def track_from_song(song: Song) -> Track:
         tuple(song.vs),
         cover_url=song.cover_url(),
         artists=tuple(Artist(s.mid, s.name) for s in song.singer if s.mid),
+    )
+
+
+def _first_text(mapping: Mapping[str, Any], *keys: str) -> str:
+    """Return the first non-empty stripped string value for any matching key."""
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
+def _int_field(value: Any, default: int = 0) -> int:
+    """Parse an integer field while preserving 0 and falling back on missing or boolean values."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _search_cover_url(album: Mapping[str, Any] | None, singers: list[Mapping[str, Any]]) -> str:
+    """Build an album or fallback singer cover URL from raw search metadata."""
+    if album is not None:
+        album_mid = _first_text(album, "mid", "albumMid", "albumMID", "albummid")
+        album_pmid = _first_text(album, "pmid", "logo")
+        if album_mid or album_pmid:
+            return Album(mid=album_mid, pmid=album_pmid).cover_url()
+    for singer in singers:
+        singer_mid = _first_text(singer, "mid", "singerMid", "singerMID", "SingerMid", "singer_mid")
+        singer_pmid = _first_text(singer, "pmid", "singerPmid", "singer_pmid", "pic_mid")
+        if singer_mid or singer_pmid:
+            return Singer(mid=singer_mid, pmid=singer_pmid).cover_url()
+    return ""
+
+
+def track_from_search_song(song: Mapping[str, Any]) -> Track:
+    """Convert one raw item from QQ search results into a shared track."""
+    raw_singers = [item for item in (song.get("singer") or ()) if isinstance(item, Mapping)]
+    parsed_singers = [
+        (
+            _first_text(singer, "mid", "singerMid", "singerMID", "SingerMid", "singer_mid"),
+            _first_text(singer, "name", "singerName", "singer_name"),
+        )
+        for singer in raw_singers
+    ]
+    artist_text = " / ".join(name for _, name in parsed_singers if name)
+    artists = tuple(Artist(mid, name) for mid, name in parsed_singers if mid)
+    album_raw = song.get("album") if isinstance(song.get("album"), Mapping) else None
+    file_raw = song.get("file") if isinstance(song.get("file"), Mapping) else {}
+    raw_vs = song.get("vs")
+    variants = (
+        tuple(item if isinstance(item, str) else "" for item in raw_vs)
+        if isinstance(raw_vs, list)
+        else ()
+    )
+    return Track(
+        _first_text(song, "mid"),
+        _first_text(song, "title", "name"),
+        artist_text,
+        _int_field(song.get("interval"), 0),
+        _first_text(file_raw, "media_mid"),
+        _int_field(song.get("type"), 0),
+        variants,
+        cover_url=_search_cover_url(album_raw, raw_singers),
+        artists=artists,
     )
 
 
@@ -221,17 +293,34 @@ class QQMusic:
 
     async def search(self, keyword: str, page: int = 1) -> SongPage:
         """Fetch one search page while preserving the server total and page size."""
-        async with asyncio.timeout(25):
-            result = await self.client.search.search_by_type(
+        request = replace(
+            self.client.search.search_by_type(
                 keyword,
                 num=30,
                 page=page,
                 highlight=False,
-            )
+            ),
+            disable_parse=True,
+        )
+        async with asyncio.timeout(25):
+            result = await request
+        if not isinstance(result, Mapping):
+            raise ValueError("QQ 音乐搜索返回了无效响应")
+        meta = result.get("meta") if isinstance(result.get("meta"), Mapping) else {}
+        body = result.get("body") if isinstance(result.get("body"), Mapping) else {}
+        raw_songs = body.get("item_song")
+        songs = raw_songs if isinstance(raw_songs, list) else []
+        tracks = [
+            track_from_search_song(song)
+            for song in songs
+            if isinstance(song, Mapping) and _first_text(song, "mid")
+        ]
+        nextpage = _int_field(meta.get("nextpage"), -1)
+        total = _int_field(meta.get("sum"), len(tracks))
         return SongPage(
-            [track_from_song(s) for s in result.song],
-            result.nextpage != -1,
-            result.total_num,
+            tracks,
+            nextpage != -1,
+            total,
             page_size=30,
         )
 
